@@ -132,7 +132,7 @@ var uploadTask = job.Data.Tasks.FirstOrDefault(t => t.Name == "upload_my_file");
 Then upload the file the file with `UploadAsync`. This can be done two ways:
 
 1. **Upload using a Stream**  
-   The file will be opened and send in chunks to CloudConvert.
+   The file will be read from the stream while it is sent to CloudConvert, without loading it into memory.
 
    > **Note**
    > The stream will not be disposed. Make sure to dispose the stream with `stream.Dispose()` or by using the [using-statement](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/keywords/using-statement) as shown in the following example.
@@ -145,6 +145,21 @@ Then upload the file the file with `UploadAsync`. This can be done two ways:
       await _cloudConvertAPI.UploadAsync(uploadTask.Result.Form.Url.ToString(), stream, fileName, uploadTask.Result.Form.Parameters);
    }
    ```
+
+   The upload requires a `Content-Length`, so the length of the stream needs to be known. For seekable streams (`stream.CanSeek`, e.g. a `FileStream` or `MemoryStream`) it is determined automatically. Non-seekable streams (e.g. the body of an HTTP request or response, or a pipe) can be uploaded in two ways:
+
+   - Pass the exact length as `contentLength`. The stream is then uploaded directly:
+     ```cs
+     using var response = await httpClient.GetAsync(fileUrl, HttpCompletionOption.ResponseHeadersRead);
+     using var stream = await response.Content.ReadAsStreamAsync();
+
+     // null if the server does not send the length
+     long contentLength = response.Content.Headers.ContentLength.Value;
+
+     await _cloudConvertAPI.UploadAsync(uploadTask.Result.Form.Url.ToString(), stream, contentLength, fileName, uploadTask.Result.Form.Parameters);
+     ```
+     The upload fails if the stream returns more or less bytes.
+   - Without `contentLength`, the SDK writes the stream to a temporary file first (in `Path.GetTempPath()`) and deletes it after the upload. This needs free disk space for the file, but not memory.
    
 2. **Upload using a byte-array (`byte[]`)**  
    The entire file will be load into memory and send to CloudConvert. 
