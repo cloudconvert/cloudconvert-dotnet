@@ -34,6 +34,9 @@ namespace CloudConvert.API
 
     Task<string> UploadAsync(string url, byte[] file, string fileName, object parameters, CancellationToken cancellationToken = default);
     Task<string> UploadAsync(string url, Stream file, string fileName, object parameters, CancellationToken cancellationToken = default);
+    // Has a default implementation, so existing implementations of this interface still compile.
+    Task<string> UploadAsync(string url, Stream file, long contentLength, string fileName, object parameters, CancellationToken cancellationToken = default)
+      => UploadAsync(url, file, fileName, parameters, cancellationToken);
     bool ValidateWebhookSignatures(string payloadString, string signature, string signingSecret);
     string CreateSignedUrl(string baseUrl, string signingSecret, JobCreateRequest job, string cacheKey = null);
   }
@@ -242,8 +245,83 @@ namespace CloudConvert.API
     public Task<string> UploadAsync(string url, byte[] file, string fileName, object parameters, CancellationToken cancellationToken)
       => _restHelper.RequestAsync(GetMultipartFormDataRequest(url, HttpMethod.Post, new ByteArrayContent(file), fileName, GetParameters(parameters)), cancellationToken);
 
-    public Task<string> UploadAsync(string url, Stream stream, string fileName, object parameters, CancellationToken cancellationToken = default)
-      => _restHelper.RequestAsync(GetMultipartFormDataRequest(url, HttpMethod.Post, new StreamContent(stream), fileName, GetParameters(parameters)), cancellationToken);
+    /// <summary>
+    /// Upload a file from a stream. The stream is not disposed.
+    ///
+    /// The upload needs a Content-Length. If the stream is not seekable its length is unknown, and it is
+    /// written to a temporary file first, which is deleted after the upload. Use the overload with the
+    /// contentLength parameter to avoid that.
+    /// </summary>
+    /// <param name="url">The URL of the upload form of the import/upload task</param>
+    /// <param name="stream">The file, read from the current position of the stream</param>
+    /// <param name="fileName"></param>
+    /// <param name="parameters">The parameters of the upload form of the import/upload task</param>
+    /// <param name="cancellationToken"></param>
+    /// <returns>
+    /// The response of the storage.
+    /// </returns>
+    public async Task<string> UploadAsync(string url, Stream stream, string fileName, object parameters, CancellationToken cancellationToken = default)
+    {
+      ArgumentNullException.ThrowIfNull(stream);
+
+      if (stream.CanSeek)
+      {
+        return await UploadStreamAsync(url, new StreamContent(stream), fileName, parameters, cancellationToken).ConfigureAwait(false);
+      }
+
+      await using var file = await BufferToTemporaryFileAsync(stream, cancellationToken).ConfigureAwait(false);
+
+      return await UploadStreamAsync(url, new StreamContent(file), fileName, parameters, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Upload a file from a stream of a known length, without buffering it. The stream is not disposed.
+    /// </summary>
+    /// <param name="url">The URL of the upload form of the import/upload task</param>
+    /// <param name="stream">The file, read from the current position of the stream</param>
+    /// <param name="contentLength">The exact number of bytes the stream returns. The upload fails if it returns more or less.</param>
+    /// <param name="fileName"></param>
+    /// <param name="parameters">The parameters of the upload form of the import/upload task</param>
+    /// <param name="cancellationToken"></param>
+    /// <returns>
+    /// The response of the storage.
+    /// </returns>
+    public Task<string> UploadAsync(string url, Stream stream, long contentLength, string fileName, object parameters, CancellationToken cancellationToken = default)
+    {
+      ArgumentNullException.ThrowIfNull(stream);
+      ArgumentOutOfRangeException.ThrowIfNegative(contentLength);
+
+      return UploadStreamAsync(url, new KnownLengthStreamContent(stream, contentLength), fileName, parameters, cancellationToken);
+    }
+
+    private Task<string> UploadStreamAsync(string url, HttpContent content, string fileName, object parameters, CancellationToken cancellationToken)
+      => _restHelper.RequestAsync(GetMultipartFormDataRequest(url, HttpMethod.Post, content, fileName, GetParameters(parameters)), cancellationToken);
+
+    private static async Task<FileStream> BufferToTemporaryFileAsync(Stream stream, CancellationToken cancellationToken)
+    {
+      FileStream file = null;
+
+      try
+      {
+        // GetTempFileName creates the file, on Unix only accessible by the current user
+        file = new FileStream(Path.GetTempFileName(), FileMode.Open, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+
+        await stream.CopyToAsync(file, cancellationToken).ConfigureAwait(false);
+        file.Position = 0;
+
+        return file;
+      }
+      catch (Exception exc)
+      {
+        if (file is not null)
+        {
+          await file.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // As the errors of the upload itself, see WebApiHandler
+        throw new WebApiException($"Buffering the stream to a temporary file failed: {exc.Message} The length of the stream is unknown, pass contentLength to upload it without buffering.", exc);
+      }
+    }
 
     public string CreateSignedUrl(string baseUrl, string signingSecret, JobCreateRequest job, string cacheKey = null)
     {
